@@ -1,60 +1,49 @@
-name: 每日自动签到
+name: 豆包每日签到
 
+# 每天 00:05（北京时间）跑一次，00:35 兜底补跑一次；GitHub 定时任务可能延迟十几分钟
+# UTC 16:05 = 北京 00:05；UTC 16:35 = 北京 00:35
 on:
   schedule:
-    # GitHub Actions 的 cron 用 UTC 时间
-    # 16:05 UTC = 北京时间次日 00:05
-    - cron: "5 16 * * *"
-    # 兜底一次：GitHub 的定时任务偶发延迟甚至丢跑，00:35 再试一遍
-    # 脚本本身是幂等的，已签到会识别成成功，不会重复领也不会报错
-    - cron: "35 16 * * *"
+    - cron: '5 16 * * *'
+    - cron: '35 16 * * *'
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "只打印请求，不真正签到"
-        type: boolean
-        default: false
-
-permissions:
-  contents: read
-
-concurrency:
-  group: doubao-checkin
-  cancel-in-progress: false
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 5
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 准备 Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: 执行签到
+      - name: 调用签到接口
         env:
-          # ---- 必填 ----
-          DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
-          DOUBAO_CHECKIN_URL: ${{ secrets.DOUBAO_CHECKIN_URL }}
-          DOUBAO_CHECKIN_METHOD: ${{ secrets.DOUBAO_CHECKIN_METHOD }}
-          DOUBAO_CHECKIN_BODY: ${{ secrets.DOUBAO_CHECKIN_BODY }}
-          DOUBAO_EXTRA_HEADERS: ${{ secrets.DOUBAO_EXTRA_HEADERS }}
-          # ---- 判定规则（可选）----
-          DOUBAO_SUCCESS_KEYWORDS: ${{ secrets.DOUBAO_SUCCESS_KEYWORDS }}
-          DOUBAO_ALREADY_KEYWORDS: ${{ secrets.DOUBAO_ALREADY_KEYWORDS }}
-          DOUBAO_SUCCESS_JSON_PATH: ${{ secrets.DOUBAO_SUCCESS_JSON_PATH }}
-          # ---- 通知（可选）----
-          DOUBAO_NOTIFY: ${{ secrets.DOUBAO_NOTIFY }}
-          DOUBAO_NOTIFY_ON_ALREADY: ${{ secrets.DOUBAO_NOTIFY_ON_ALREADY }}
-          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
-          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          BARK_URL: ${{ secrets.BARK_URL }}
-          CUSTOM_WEBHOOK: ${{ secrets.CUSTOM_WEBHOOK }}
-        run: python main.py ${{ inputs.dry_run && '--dry-run' || '' }}
+          DOUBAO_SESSIONID: ${{ secrets.DOUBAO_SESSIONID }}
+        run: |
+          set -uo pipefail
+          if [ -z "${DOUBAO_SESSIONID:-}" ]; then
+            echo "::error::缺少 Secret DOUBAO_SESSIONID"
+            exit 2
+          fi
+
+          # 接口与参数均已实测：query 只需 aid=497858，body 固定，签名参数（msToken / a_bogus）服务端不校验
+          resp=$(curl -sS --max-time 30 -X POST \
+            "https://www.doubao.com/alice/ug/campaign/landing/checkin?aid=497858" \
+            -H "Cookie: sessionid=${DOUBAO_SESSIONID}" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36" \
+            -H "Referer: https://www.doubao.com/" \
+            -H "Origin: https://www.doubao.com" \
+            --data '{"scene":"pc_incentive_task_mvp_v3"}' || echo "CURL_FAILED")
+
+          echo "响应: ${resp}"
+
+          if [ "${resp}" = "CURL_FAILED" ]; then
+            echo "::error::请求失败，未拿到响应"
+            exit 3
+          fi
+
+          code=$(printf '%s' "$resp" | python3 -c "import sys,json;print(json.load(sys.stdin).get('code',''))" 2>/dev/null || echo "")
+          if [ "$code" != "0" ]; then
+            echo "::error::签到失败，code=${code}（code=710012001 表示 sessionid 失效，需要重新抓取）"
+            exit 4
+          fi
+
+          printf '%s' "$resp" | python3 -c "import sys,json;d=json.load(sys.stdin).get('data') or {};print('签到日期:',d.get('checkin_date'));print('连续天数:',d.get('continuous_days'));print('奖励:',d.get('reward_amount'),d.get('reward_code'));print('今日是否已签过(幂等):',d.get('idempotent'))"
